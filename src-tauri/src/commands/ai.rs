@@ -41,15 +41,9 @@ impl AiCancelState {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum AiAgentEvent {
     #[serde(rename_all = "camelCase")]
-    Thinking {
-        request_id: String,
-        text: String,
-    },
+    Thinking { request_id: String, text: String },
     #[serde(rename_all = "camelCase")]
-    Delta {
-        request_id: String,
-        text: String,
-    },
+    Delta { request_id: String, text: String },
     #[serde(rename_all = "camelCase")]
     Done {
         request_id: String,
@@ -61,14 +55,9 @@ pub enum AiAgentEvent {
         usage: Option<AiUsage>,
     },
     #[serde(rename_all = "camelCase")]
-    Error {
-        request_id: String,
-        message: String,
-    },
+    Error { request_id: String, message: String },
     #[serde(rename_all = "camelCase")]
-    Cancelled {
-        request_id: String,
-    },
+    Cancelled { request_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -163,7 +152,16 @@ pub fn parse_markdown_frontmatter(raw: &str, fallback_name: &str) -> (String, St
     if description.is_empty() {
         for line in trimmed.lines() {
             let l = line.trim();
-            if l.is_empty() || l == "---" || l.starts_with('#') || l.starts_with("name:") || l.starts_with("description:") || l.starts_with("metadata:") || l.starts_with("tools:") || l.starts_with("model:") || l.starts_with("origin:") {
+            if l.is_empty()
+                || l == "---"
+                || l.starts_with('#')
+                || l.starts_with("name:")
+                || l.starts_with("description:")
+                || l.starts_with("metadata:")
+                || l.starts_with("tools:")
+                || l.starts_with("model:")
+                || l.starts_with("origin:")
+            {
                 continue;
             }
             description = l.chars().take(180).collect();
@@ -199,7 +197,9 @@ fn find_ecc_root(workspace_root: Option<&str>) -> Option<std::path::PathBuf> {
             }
         }
     }
-    candidates.into_iter().find(|p| p.join("skills").is_dir() || p.join("agents").is_dir())
+    candidates
+        .into_iter()
+        .find(|p| p.join("skills").is_dir() || p.join("agents").is_dir())
 }
 
 #[command]
@@ -335,7 +335,10 @@ pub async fn ecc_read_item(path: String) -> Result<String, String> {
     if !canonical.is_file() || canonical.extension().and_then(|s| s.to_str()) != Some("md") {
         return Err("Invalid ECC markdown file path.".to_string());
     }
-    let normalized = canonical.to_string_lossy().replace('\\', "/").to_lowercase();
+    let normalized = canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
     if !normalized.contains("/ecc/") {
         return Err("Refused to read file outside ECC directory.".to_string());
     }
@@ -457,7 +460,11 @@ fn extract_api_error(status: reqwest::StatusCode, body: &str) -> String {
         );
     }
     if snippet.is_empty() {
-        format!("HTTP {} ({})", status.as_u16(), status.canonical_reason().unwrap_or("Request failed"))
+        format!(
+            "HTTP {} ({})",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("Request failed")
+        )
     } else {
         format!("HTTP {}: {}", status.as_u16(), snippet)
     }
@@ -518,7 +525,10 @@ pub fn parse_gemini_models(json: &Value) -> Vec<AiModelInfo> {
             let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).to_string();
+            let id = raw_name
+                .strip_prefix("models/")
+                .unwrap_or(raw_name)
+                .to_string();
             let name = item
                 .get("displayName")
                 .and_then(Value::as_str)
@@ -625,8 +635,8 @@ pub async fn ai_fetch_models(
         return Err(extract_api_error(status, &body));
     }
 
-    let json: Value =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid JSON response from provider: {e}"))?;
+    let json: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid JSON response from provider: {e}"))?;
 
     let models = match provider_id.as_str() {
         "anthropic" => parse_anthropic_models(&json),
@@ -635,7 +645,9 @@ pub async fn ai_fetch_models(
     };
 
     if models.is_empty() {
-        return Err("Connected successfully, but the provider returned no available models.".to_string());
+        return Err(
+            "Connected successfully, but the provider returned no available models.".to_string(),
+        );
     }
 
     Ok(models)
@@ -675,7 +687,11 @@ pub async fn ai_send_chat(
                 if msg.role == "system" {
                     system_parts.push(msg.content.as_str());
                 } else {
-                    let role = if msg.role == "assistant" { "assistant" } else { "user" };
+                    let role = if msg.role == "assistant" {
+                        "assistant"
+                    } else {
+                        "user"
+                    };
                     chat_messages.push(json!({
                         "role": role,
                         "content": msg.content,
@@ -759,7 +775,11 @@ pub async fn ai_send_chat(
                 if msg.role == "system" {
                     system_parts.push(msg.content.as_str());
                 } else {
-                    let role = if msg.role == "assistant" { "model" } else { "user" };
+                    let role = if msg.role == "assistant" {
+                        "model"
+                    } else {
+                        "user"
+                    };
                     contents.push(json!({
                         "role": role,
                         "parts": [{ "text": msg.content }],
@@ -850,10 +870,12 @@ pub async fn ai_send_chat(
                 req = req.header("X-Title", "Rustor Code Editor");
             }
 
-            let response = req
-                .send()
-                .await
-                .map_err(|e| format!("Network error sending chat request to {url}: {}", format_reqwest_error(&e)))?;
+            let response = req.send().await.map_err(|e| {
+                format!(
+                    "Network error sending chat request to {url}: {}",
+                    format_reqwest_error(&e)
+                )
+            })?;
 
             let status = response.status();
             let body = response
@@ -1257,12 +1279,18 @@ mod tests {
 
     #[test]
     fn test_resolve_base_url() {
-        assert_eq!(resolve_base_url("openai", None), "https://api.openai.com/v1");
+        assert_eq!(
+            resolve_base_url("openai", None),
+            "https://api.openai.com/v1"
+        );
         assert_eq!(
             resolve_base_url("custom", Some("https://my-proxy.example.com/v1/")),
             "https://my-proxy.example.com/v1"
         );
-        assert_eq!(resolve_base_url("ollama", Some("  ")), "http://localhost:11434/v1");
+        assert_eq!(
+            resolve_base_url("ollama", Some("  ")),
+            "http://localhost:11434/v1"
+        );
     }
 
     #[test]
