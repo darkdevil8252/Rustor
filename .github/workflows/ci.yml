@@ -68,7 +68,7 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
           - os: macos-latest
-            target: x86_64-apple-darwin
+            target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps:
@@ -100,7 +100,7 @@ jobs:
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install pkg-config
+          brew install pkg-config openssl@3
 
       - name: Run Rust unit tests
         run: cargo test --lib --bins --target ${{ matrix.target }}
@@ -217,7 +217,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             artifact_name: rustor-linux
           - os: macos-latest
-            target: x86_64-apple-darwin
+            target: aarch64-apple-darwin
             artifact_name: rustor-macos
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -253,7 +253,7 @@ jobs:
       - name: Install system dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install pkg-config
+          brew install pkg-config openssl@3
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

@@ -112,10 +112,17 @@ export interface AiModelInfo {
   ownedBy?: string
 }
 
+export interface AiImageAttachment {
+  mimeType: string
+  base64: string
+  name?: string
+}
+
 export interface AiChatMessage {
   id: string
   role: 'user' | 'assistant' | 'system'
   content: string
+  images?: AiImageAttachment[]
   reasoning?: string
   durationMs?: number
   totalTokens?: number
@@ -452,7 +459,8 @@ interface AIState {
     prompt: string,
     activeFileContext?: ActiveFileContext | null,
     workspaceRoot?: string | null,
-    attachedContexts?: AttachedContextItem[]
+    attachedContexts?: AttachedContextItem[],
+    images?: AiImageAttachment[]
   ) => Promise<void>
   regenerateLast: (
     activeFileContext?: ActiveFileContext | null,
@@ -617,7 +625,11 @@ export const useAIStore = create<AIState>((set, get) => {
       'active'
     )
 
-    const apiMessages: Array<{ role: string; content: string }> = [
+    const apiMessages: Array<{
+      role: string
+      content: string
+      images?: Array<{ mimeType: string; base64: string }>
+    }> = [
       { role: 'system', content: getSystemPromptForMode(mode, workspaceRoot) },
     ]
 
@@ -734,7 +746,13 @@ export const useAIStore = create<AIState>((set, get) => {
 
     for (const m of conversation) {
       if (m.role === 'user' || m.role === 'assistant') {
-        apiMessages.push({ role: m.role, content: m.content })
+        apiMessages.push({
+          role: m.role,
+          content: m.content,
+          ...(m.images && m.images.length > 0
+            ? { images: m.images.map(img => ({ mimeType: img.mimeType, base64: img.base64 })) }
+            : {}),
+        })
       }
     }
 
@@ -1327,14 +1345,15 @@ export const useAIStore = create<AIState>((set, get) => {
       }
     },
 
-    sendMessage: async (prompt, activeFileContext, workspaceRoot, attachedContexts) => {
+    sendMessage: async (prompt, activeFileContext, workspaceRoot, attachedContexts, images) => {
       const trimmed = prompt.trim()
-      if (!trimmed) return
+      if (!trimmed && (!images || images.length === 0)) return
 
       const userMsg: AiChatMessage = {
         id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         role: 'user',
-        content: trimmed,
+        content: trimmed || '(Attached image)',
+        ...(images && images.length > 0 ? { images } : {}),
         timestamp: Date.now(),
       }
       await dispatchChatRequest(

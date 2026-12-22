@@ -71,9 +71,46 @@ pub struct AiModelInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AiImageAttachment {
+    pub mime_type: String,
+    pub base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AiChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<AiImageAttachment>>,
+}
+
+fn format_openai_messages(messages: &[AiChatMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|msg| {
+            let has_images = msg
+                .images
+                .as_ref()
+                .map(|imgs| !imgs.is_empty())
+                .unwrap_or(false);
+            if has_images && msg.role == "user" {
+                let mut parts = vec![json!({ "type": "text", "text": msg.content })];
+                if let Some(imgs) = &msg.images {
+                    for img in imgs {
+                        let url = format!("data:{};base64,{}", img.mime_type, img.base64);
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": url }
+                        }));
+                    }
+                }
+                json!({ "role": msg.role, "content": parts })
+            } else {
+                json!({ "role": msg.role, "content": msg.content })
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -692,10 +729,33 @@ pub async fn ai_send_chat(
                     } else {
                         "user"
                     };
-                    chat_messages.push(json!({
-                        "role": role,
-                        "content": msg.content,
-                    }));
+                    let has_images = msg
+                        .images
+                        .as_ref()
+                        .map(|imgs| !imgs.is_empty())
+                        .unwrap_or(false);
+                    if has_images && role == "user" {
+                        let mut parts = Vec::new();
+                        if let Some(imgs) = &msg.images {
+                            for img in imgs {
+                                parts.push(json!({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": img.mime_type,
+                                        "data": img.base64,
+                                    }
+                                }));
+                            }
+                        }
+                        parts.push(json!({ "type": "text", "text": msg.content }));
+                        chat_messages.push(json!({ "role": role, "content": parts }));
+                    } else {
+                        chat_messages.push(json!({
+                            "role": role,
+                            "content": msg.content,
+                        }));
+                    }
                 }
             }
 
@@ -780,9 +840,22 @@ pub async fn ai_send_chat(
                     } else {
                         "user"
                     };
+                    let mut parts = vec![json!({ "text": msg.content })];
+                    if role == "user" {
+                        if let Some(imgs) = &msg.images {
+                            for img in imgs {
+                                parts.push(json!({
+                                    "inlineData": {
+                                        "mimeType": img.mime_type,
+                                        "data": img.base64,
+                                    }
+                                }));
+                            }
+                        }
+                    }
                     contents.push(json!({
                         "role": role,
-                        "parts": [{ "text": msg.content }],
+                        "parts": parts,
                     }));
                 }
             }
@@ -855,7 +928,7 @@ pub async fn ai_send_chat(
         _ => {
             let mut payload = json!({
                 "model": trimmed_model,
-                "messages": messages,
+                "messages": format_openai_messages(&messages),
             });
             if let Some(temp) = temperature {
                 payload["temperature"] = json!(temp);
@@ -1050,7 +1123,7 @@ pub async fn ai_send_chat_stream(
         // OpenAI-compatible SSE streaming
         let mut payload = json!({
             "model": trimmed_model,
-            "messages": messages,
+            "messages": format_openai_messages(&messages),
             "stream": true,
         });
         if let Some(temp) = temperature {

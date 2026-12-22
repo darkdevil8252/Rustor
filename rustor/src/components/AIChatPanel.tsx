@@ -57,12 +57,13 @@ import {
   AiChatMessage,
   AiCommandActionState,
   AiFileActionState,
+  AiImageAttachment,
   AttachedContextItem,
   getProviderMeta,
   useAIStore,
 } from '../store/ai'
 import { useUIStore } from '../store/ui'
-import { useWorkspaceStore } from '../store/workspace'
+import { FileNode, useWorkspaceStore } from '../store/workspace'
 import { editorController } from '../services/editorController'
 import { terminalController } from '../services/terminalController'
 import {
@@ -1049,7 +1050,7 @@ function AssistantMessageBody({
 
 export function AIChatPanel({ className = '' }: { className?: string }) {
   const { setAIChatOpen } = useUIStore()
-  const { openFiles, activeFilePath, rootPath, readFile, openFolder } = useWorkspaceStore()
+  const { openFiles, activeFilePath, rootPath, fileTree, readFile, openFolder } = useWorkspaceStore()
   const {
     provider,
     rememberKey,
@@ -1112,12 +1113,14 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
   const [eccTab, setEccTab] = useState<'skills' | 'agents' | 'rules'>('skills')
   const [eccSearch, setEccSearch] = useState('')
   const [attachedContexts, setAttachedContexts] = useState<AttachedContextItem[]>([])
+  const [attachedImages, setAttachedImages] = useState<AiImageAttachment[]>([])
   const [contextNotice, setContextNotice] = useState<string | null>(null)
   const [modelSearch, setModelSearch] = useState('')
   const [modelFilter, setModelFilter] = useState<'all' | 'vision' | 'edit'>('all')
   const [revealKey, setRevealKey] = useState(false)
   const [prompt, setPrompt] = useState('')
   const [slashIndex, setSlashIndex] = useState(0)
+  const [mentionIndex, setMentionIndex] = useState(0)
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null)
   const [editingText, setEditingText] = useState('')
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null)
@@ -1360,7 +1363,8 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
 
   const handleSend = async (overridePrompt?: string) => {
     const text = (overridePrompt ?? prompt).trim()
-    if (!text || isSending) return
+    const imgs = overridePrompt ? undefined : attachedImages
+    if ((!text && (!imgs || imgs.length === 0)) || isSending) return
 
     if (text.startsWith('/') && !text.includes(' ')) {
       const exact = SLASH_COMMANDS.find(c => c.command === text.toLowerCase())
@@ -1374,11 +1378,125 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
     if (!overridePrompt) {
       setPrompt('')
       setAttachedContexts([])
+      setAttachedImages([])
     }
-    await sendMessage(text, buildFileContext(), rootPath, attachments)
+    await sendMessage(text, buildFileContext(), rootPath, attachments, imgs)
+  }
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items
+    if (!items) return
+    const imageFiles: File[] = []
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]
+      if (item.type.startsWith('image/')) {
+        const f = item.getAsFile()
+        if (f) imageFiles.push(f)
+      }
+    }
+    if (imageFiles.length === 0) return
+    e.preventDefault()
+    for (const file of imageFiles) {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : ''
+        const commaIdx = result.indexOf(',')
+        if (commaIdx === -1) return
+        const base64 = result.slice(commaIdx + 1)
+        const mimeType = file.type || 'image/png'
+        setAttachedImages(prev => [
+          ...prev,
+          { mimeType, base64, name: file.name || `pasted-${prev.length + 1}.png` },
+        ])
+      }
+      reader.readAsDataURL(file)
+    }
+  }
+
+  const mentionMatch = useMemo(() => {
+    const m = prompt.match(/(?:^|\s)@([^\s]*)$/)
+    return m ? m[1].toLowerCase() : null
+  }, [prompt])
+
+  const mentionCandidates = useMemo(() => {
+    if (mentionMatch === null) return []
+    const results: Array<{ path: string; name: string; isOpen?: boolean }> = []
+    const seen = new Set<string>()
+    for (const f of openFiles) {
+      if (f.isBinary || f.isUntitled) continue
+      if (!seen.has(f.path)) {
+        seen.add(f.path)
+        results.push({ path: f.path, name: f.name, isOpen: true })
+      }
+    }
+    const walk = (nodes: FileNode[]) => {
+      for (const n of nodes) {
+        if (n.isDirectory && n.children) {
+          walk(n.children)
+        } else if (!n.isDirectory && !seen.has(n.path)) {
+          seen.add(n.path)
+          results.push({ path: n.path, name: n.name })
+        }
+        if (results.length >= 200) return
+      }
+    }
+    walk(fileTree)
+    return results
+      .filter(
+        r =>
+          !mentionMatch ||
+          r.name.toLowerCase().includes(mentionMatch) ||
+          r.path.toLowerCase().includes(mentionMatch)
+      )
+      .slice(0, 12)
+  }, [mentionMatch, openFiles, fileTree])
+
+  const selectMention = async (item: { path: string; name: string }) => {
+    setPrompt(prev => prev.replace(/@[^\s]*$/, '').trimEnd())
+    const open = openFiles.find(f => f.path === item.path)
+    let content = open?.content
+    if (content === undefined) {
+      try {
+        content = await readFile(item.path)
+      } catch {
+        content = undefined
+      }
+    }
+    setAttachedContexts(prev =>
+      prev.some(entry => entry.path === item.path)
+        ? prev
+        : [...prev, { path: item.path, name: item.name, kind: 'file', content }]
+    )
+    textareaRef.current?.focus()
   }
 
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mentionCandidates.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        setMentionIndex(prev => (prev + 1) % mentionCandidates.length)
+        return
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        setMentionIndex(
+          prev => (prev - 1 + mentionCandidates.length) % mentionCandidates.length
+        )
+        return
+      }
+      if (e.key === 'Tab' || e.key === 'Enter') {
+        e.preventDefault()
+        const target = mentionCandidates[mentionIndex] ?? mentionCandidates[0]
+        if (target) void selectMention(target)
+        return
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setPrompt(prev => prev.replace(/@[^\s]*$/, ''))
+        return
+      }
+    }
+
     if (matchingSlashCommands.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
@@ -2091,6 +2209,47 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
 
       {/* Bottom Rounded Composer Card — exact screenshot layout */}
       <div className="relative z-10 shrink-0 bg-[#1e1e1e] px-3 pb-3 pt-2">
+        {mentionCandidates.length > 0 && (
+          <div
+            role="listbox"
+            aria-label="Mentions"
+            className="absolute bottom-full left-3 right-3 z-50 mb-1.5 overflow-hidden rounded-xl border border-[#353535] bg-[#242424] shadow-2xl"
+          >
+            <div className="border-b border-[#303030] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#8e8e8e]">
+              Mention File
+            </div>
+            <div className="max-h-56 overflow-y-auto p-1">
+              {mentionCandidates.map((item, idx) => (
+                <button
+                  key={item.path}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === mentionIndex}
+                  onMouseEnter={() => setMentionIndex(idx)}
+                  onClick={() => void selectMention(item)}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                    idx === mentionIndex
+                      ? 'bg-[#343434] text-[#f5f5f5]'
+                      : 'text-[#d4d4d4] hover:bg-[#2d2d2d]'
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-[#a8c7fa]" />
+                    <span className="truncate font-mono text-[11px] font-medium">
+                      {item.name}
+                    </span>
+                  </span>
+                  {item.isOpen && (
+                    <span className="shrink-0 rounded bg-[#2e7cf6]/20 px-1.5 py-0.5 text-[9.5px] text-[#7dd3fc]">
+                      open
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         {matchingSlashCommands.length > 0 && (
           <div
             role="listbox"
@@ -2134,8 +2293,32 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
         <div className="rounded-2xl border border-[#363636] bg-[#252525] shadow-lg transition-colors focus-within:border-[#4b4b4b]">
           {/* Attached Context Pills */}
           {((activeFile && !activeFile.isBinary && includeActiveFileContext) ||
-            attachedContexts.length > 0) && (
+            attachedContexts.length > 0 ||
+            attachedImages.length > 0) && (
             <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5">
+              {attachedImages.map((img, idx) => (
+                <div
+                  key={`${img.name ?? 'img'}-${idx}`}
+                  className="group relative flex items-center gap-1.5 rounded-lg border border-[#3a3a3a] bg-[#2e2e2e] p-1 pr-2 text-[10.5px] text-[#c8c8c8]"
+                >
+                  <img
+                    src={`data:${img.mimeType};base64,${img.base64}`}
+                    alt={img.name || 'Attached image'}
+                    className="h-6 w-6 rounded object-cover"
+                  />
+                  <span className="max-w-[110px] truncate">{img.name || 'Image'}</span>
+                  <button
+                    type="button"
+                    aria-label="Remove attached image"
+                    onClick={() =>
+                      setAttachedImages(prev => prev.filter((_, i) => i !== idx))
+                    }
+                    className="text-[#8a8a8a] hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
               {activeFile && !activeFile.isBinary && includeActiveFileContext && (
                 <button
                   type="button"
@@ -2183,8 +2366,10 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
             onChange={e => {
               setPrompt(e.target.value)
               setSlashIndex(0)
+              setMentionIndex(0)
             }}
             onKeyDown={handleComposerKeyDown}
+            onPaste={handlePaste}
             rows={2}
             disabled={isSending}
             placeholder={
@@ -2530,7 +2715,7 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
                 <button
                   type="button"
                   onClick={() => void handleSend()}
-                  disabled={!prompt.trim() || models.length === 0}
+                  disabled={(!prompt.trim() && attachedImages.length === 0) || models.length === 0}
                   aria-label="Send Message"
                   title="Send (Enter)"
                   className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#3a3a3a] text-[#e6e6e6] transition-colors hover:bg-[#4a4a4a] disabled:bg-[#2e2e2e] disabled:text-[#666666]"

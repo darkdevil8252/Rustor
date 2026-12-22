@@ -494,6 +494,71 @@ pub async fn rename_file(old_path: String, new_path: String) -> Result<()> {
     Ok(())
 }
 
+pub struct WatcherState {
+    watcher: std::sync::Mutex<Option<RecommendedWatcher>>,
+    watched_path: std::sync::Mutex<Option<PathBuf>>,
+}
+
+impl Default for WatcherState {
+    fn default() -> Self {
+        Self {
+            watcher: std::sync::Mutex::new(None),
+            watched_path: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+pub fn watch_directory(
+    app_handle: AppHandle,
+    state: &WatcherState,
+    root_path: String,
+) -> Result<()> {
+    let target = PathBuf::from(&root_path);
+    if !target.is_dir() {
+        anyhow::bail!("Directory does not exist: {}", target.display());
+    }
+
+    let mut watcher_guard = state
+        .watcher
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Watcher lock poisoned"))?;
+    let mut path_guard = state
+        .watched_path
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Watched path lock poisoned"))?;
+
+    // Initialize watcher lazily on first call
+    if watcher_guard.is_none() {
+        let (tx, rx) = mpsc::channel::<Result<Event, notify::Error>>();
+        let watcher = RecommendedWatcher::new(tx, notify::Config::default())?;
+        *watcher_guard = Some(watcher);
+
+        let handle = app_handle.clone();
+        std::thread::spawn(move || {
+            for res in rx {
+                if let Ok(event) = res {
+                    if matches!(
+                        event.kind,
+                        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                    ) {
+                        let _ = handle.emit("file-changed", ());
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some(watcher) = watcher_guard.as_mut() {
+        if let Some(prev) = path_guard.take() {
+            let _ = watcher.unwatch(&prev);
+        }
+        watcher.watch(&target, RecursiveMode::Recursive)?;
+        *path_guard = Some(target);
+    }
+
+    Ok(())
+}
+
 pub async fn start_watcher(app_handle: AppHandle) -> Result<()> {
     let (tx, rx) = mpsc::channel::<Result<Event, notify::Error>>();
 

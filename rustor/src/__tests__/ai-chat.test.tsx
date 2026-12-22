@@ -482,4 +482,38 @@ describe('BYOK AI Chat Panel', () => {
     fireEvent.click(screen.getByText('architect'))
     expect(useAIStore.getState().activeAgentId).toBe('agent:architect')
   })
+
+  it('opens @ mentions popup for workspace and open files', () => {
+    useWorkspaceStore.setState({
+      rootPath: 'C:\\proj',
+      openFiles: [
+        {
+          path: 'C:\\proj\\src\\app.ts',
+          name: 'app.ts',
+          languageId: 'typescript',
+          content: 'export const app = 1',
+          isDirty: false,
+        },
+      ],
+      fileTree: [
+        {
+          path: 'C:\\proj\\src',
+          name: 'src',
+          isDirectory: true,
+          children: [
+            { path: 'C:\\proj\\src\\utils.ts', name: 'utils.ts', isDirectory: false },
+          ],
+        },
+      ],
+    })
+
+    render(<AIChatPanel />)
+
+    const promptInput = screen.getByLabelText('AI Chat Prompt')
+    fireEvent.change(promptInput, { target: { value: 'Check @' } })
+
+    expect(screen.getByRole('listbox', { name: 'Mentions' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /app\.ts/ })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: /utils\.ts/ })).toBeInTheDocument()
+  })
 })

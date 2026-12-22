@@ -75,6 +75,16 @@ pub async fn replace_in_files(
 }
 
 #[command]
+pub async fn watch_directory(
+    app_handle: tauri::AppHandle,
+    state: tauri::State<'_, crate::file_system::WatcherState>,
+    root_path: String,
+) -> Result<(), String> {
+    crate::file_system::watch_directory(app_handle, state.inner(), root_path)
+        .map_err(|e| e.to_string())
+}
+
+#[command]
 pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {

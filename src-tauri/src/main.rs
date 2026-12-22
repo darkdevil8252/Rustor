@@ -35,6 +35,7 @@ async fn main() {
         .manage(crate::lsp::manager::LspManager::new())
         .manage(commands::terminal::TerminalState::default())
         .manage(commands::ai::AiCancelState::default())
+        .manage(file_system::WatcherState::default())
         .setup(|app| {
             // Set up window
             let window = app.get_webview_window("main").unwrap();
@@ -61,6 +62,7 @@ async fn main() {
             commands::fs::rename_file,
             commands::fs::search_in_files,
             commands::fs::replace_in_files,
+            commands::fs::watch_directory,
             commands::fs::reveal_in_explorer,
             // Window commands
             commands::window::start_drag,

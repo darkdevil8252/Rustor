@@ -232,6 +232,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => {
       set({ isLoading: true, error: null, rootPath: path })
       try {
         const tree = await invoke<FileNode[]>('get_file_tree', { rootPath: path })
+        void invoke('watch_directory', { rootPath: path }).catch(() => {})
         const folderName = path.split(/[/\\]/).filter(Boolean).pop() || path
         set(state => ({
           fileTree: tree,
