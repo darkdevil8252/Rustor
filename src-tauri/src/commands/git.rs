@@ -74,7 +74,7 @@ pub async fn get_git_status(path: String) -> Result<Vec<GitStatusEntry>, String>
 #[command]
 pub async fn get_git_diff(
     path: String,
-    _file_path: String,
+    file_path: String,
     staged: Option<bool>,
 ) -> Result<String, String> {
     let repo = Repository::open(&path).map_err(|e| e.to_string())?;
@@ -82,28 +82,36 @@ pub async fn get_git_diff(
 
     let mut diff_opts = DiffOptions::new();
     diff_opts.context_lines(3);
+    diff_opts.include_untracked(true);
+    diff_opts.show_untracked_content(true);
+    diff_opts.recurse_untracked_dirs(true);
+    let trimmed_file = file_path.trim();
+    if !trimmed_file.is_empty() {
+        diff_opts.pathspec(trimmed_file);
+    }
+
+    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
 
     let diff = if staged {
-        let head = repo.head().map_err(|e| e.to_string())?;
-        let tree = head.peel_to_tree().map_err(|e| e.to_string())?;
         let mut index = repo.index().map_err(|e| e.to_string())?;
         let index_tree = repo
             .find_tree(index.write_tree().map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
 
-        repo.diff_tree_to_tree(Some(&tree), Some(&index_tree), Some(&mut diff_opts))
+        repo.diff_tree_to_tree(head_tree.as_ref(), Some(&index_tree), Some(&mut diff_opts))
             .map_err(|e| e.to_string())?
     } else {
-        let head = repo.head().map_err(|e| e.to_string())?;
-        let tree = head.peel_to_tree().map_err(|e| e.to_string())?;
-
-        repo.diff_tree_to_workdir_with_index(Some(&tree), Some(&mut diff_opts))
+        repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut diff_opts))
             .map_err(|e| e.to_string())?
     };
 
     let mut output = String::new();
     diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
         use std::str::from_utf8;
+        let origin = line.origin();
+        if matches!(origin, '+' | '-' | ' ') {
+            output.push(origin);
+        }
         let content = from_utf8(line.content()).unwrap_or("");
         output.push_str(content);
         true
@@ -345,6 +353,126 @@ pub async fn git_checkout(repo_path: String, paths: Vec<String>) -> Result<(), S
     repo.checkout_head(Some(&mut opts))
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchInfo {
+    pub name: String,
+    pub is_current: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitInfo {
+    pub id: String,
+    pub short_id: String,
+    pub summary: String,
+    pub author: String,
+    pub timestamp: i64,
+}
+
+#[command]
+pub async fn git_init(repo_path: String) -> Result<(), String> {
+    Repository::init(&repo_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[command]
+pub async fn git_branches(repo_path: String) -> Result<Vec<GitBranchInfo>, String> {
+    let repo = Repository::open(&repo_path).map_err(|e| e.to_string())?;
+    let current = repo
+        .head()
+        .ok()
+        .and_then(|h| h.shorthand().map(ToOwned::to_owned))
+        .unwrap_or_default();
+    let branches = repo
+        .branches(Some(git2::BranchType::Local))
+        .map_err(|e| e.to_string())?;
+
+    let mut list = Vec::new();
+    for item in branches {
+        let (branch, _) = item.map_err(|e| e.to_string())?;
+        if let Some(name) = branch.name().map_err(|e| e.to_string())? {
+            list.push(GitBranchInfo {
+                is_current: name == current || branch.is_head(),
+                name: name.to_string(),
+            });
+        }
+    }
+    if list.is_empty() && !current.is_empty() {
+        list.push(GitBranchInfo {
+            name: current,
+            is_current: true,
+        });
+    }
+    Ok(list)
+}
+
+#[command]
+pub async fn git_switch_branch(
+    repo_path: String,
+    branch_name: String,
+    create: Option<bool>,
+) -> Result<(), String> {
+    let trimmed = branch_name.trim();
+    if trimmed.is_empty() {
+        return Err("Branch name cannot be empty.".to_string());
+    }
+    let repo = Repository::open(&repo_path).map_err(|e| e.to_string())?;
+
+    if create.unwrap_or(false) {
+        let head_commit = repo
+            .head()
+            .and_then(|h| h.peel_to_commit())
+            .map_err(|e| format!("Create an initial commit before branching: {e}"))?;
+        repo.branch(trimmed, &head_commit, false)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let refname = format!("refs/heads/{trimmed}");
+    let obj = repo.revparse_single(&refname).map_err(|e| e.to_string())?;
+    repo.checkout_tree(&obj, None).map_err(|e| e.to_string())?;
+    repo.set_head(&refname).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[command]
+pub async fn git_log(
+    repo_path: String,
+    limit: Option<usize>,
+) -> Result<Vec<GitCommitInfo>, String> {
+    let repo = Repository::open(&repo_path).map_err(|e| e.to_string())?;
+    let max_count = limit.unwrap_or(20).clamp(1, 100);
+    let mut revwalk = match repo.revwalk() {
+        Ok(rw) => rw,
+        Err(_) => return Ok(Vec::new()),
+    };
+    if revwalk.push_head().is_err() {
+        return Ok(Vec::new());
+    }
+    let _ = revwalk.set_sorting(git2::Sort::TIME);
+
+    let mut commits = Vec::new();
+    for oid_res in revwalk.take(max_count) {
+        let Ok(oid) = oid_res else { continue };
+        let Ok(commit) = repo.find_commit(oid) else {
+            continue;
+        };
+        let id = oid.to_string();
+        let short_id = id.chars().take(7).collect();
+        let summary = commit.summary().unwrap_or("(no message)").to_string();
+        let author = commit.author().name().unwrap_or("Unknown").to_string();
+        let timestamp = commit.time().seconds();
+        commits.push(GitCommitInfo {
+            id,
+            short_id,
+            summary,
+            author,
+            timestamp,
+        });
+    }
+    Ok(commits)
 }
 
 #[cfg(test)]
@@ -700,5 +828,26 @@ mod tests {
             .unwrap();
         assert_eq!(content, "# Test Repo");
         assert!(temp_dir.path().join("extra.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn test_git_branches_switch_and_log() {
+        let temp_dir = TempDir::new().unwrap();
+        init_git_repo(&temp_dir).await;
+
+        let log = git_log(repo_path(&temp_dir), Some(10)).await.unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].summary, "Initial commit");
+
+        git_switch_branch(repo_path(&temp_dir), "feature-x".to_string(), Some(true))
+            .await
+            .unwrap();
+        let active = git_branch(repo_path(&temp_dir)).await.unwrap();
+        assert_eq!(active, "feature-x");
+
+        let branches = git_branches(repo_path(&temp_dir)).await.unwrap();
+        assert!(branches
+            .iter()
+            .any(|b| b.name == "feature-x" && b.is_current));
     }
 }

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import Editor, { DiffEditor } from '@monaco-editor/react'
-import { Check, FileText, FileWarning, Loader2, Sparkles, X } from 'lucide-react'
+import { ArrowRight, Check, FileText, FileWarning, Loader2, Sparkles, X } from 'lucide-react'
 import { useWorkspaceStore, OpenFile } from '../store/workspace'
+import { useAIStore } from '../store/ai'
+import { useUIStore } from '../store/ui'
 import { useSettingsStore } from '../store/settings'
 import { getBuiltinTheme, mixHexColors } from '../themes'
 import {
@@ -254,12 +256,114 @@ export function EditorComponent({ file, onSave, onClose }: EditorProps) {
   const [, setDiagnostics] = useState<Diagnostic[]>([])
   const activeFilePathRef = useRef(activeFilePath)
 
+  // Inline AI Edit (Ctrl+K) state
+  const [inlineEdit, setInlineEdit] = useState<{
+    startLine: number
+    endLine: number
+    selectedCode: string
+    beforeContext: string
+    afterContext: string
+  } | null>(null)
+  const [inlinePrompt, setInlinePrompt] = useState('')
+  const [inlineBusy, setInlineBusy] = useState(false)
+  const [inlineError, setInlineError] = useState<string | null>(null)
+  const inlineInputRef = useRef<HTMLInputElement>(null)
+  const aiProvider = useAIStore(s => s.provider)
+  const aiSelectedModel = useAIStore(s => s.selectedModelByProvider[s.provider] ?? '')
+
   const storeActiveFile = openFiles.find(f => f.path === activeFilePath) ?? null
   const activeFile: OpenFile | null = file ?? storeActiveFile
 
   useEffect(() => {
     activeFilePathRef.current = activeFilePath
+    setInlineEdit(null)
+    setInlineError(null)
   }, [activeFilePath])
+
+  const openInlineEditBar = useCallback(() => {
+    if (!activeFile || activeFile.isBinary) return
+    const editor = editorInstance ?? editorController.getEditor()
+    const model = editor?.getModel?.()
+    const lines = (model?.getValue?.() ?? activeFile.content).split('\n')
+    let startLine = 1
+    let endLine = Math.max(1, lines.length)
+
+    const sel = editor?.getSelection?.()
+    if (sel) {
+      if (sel.isEmpty?.()) {
+        startLine = sel.startLineNumber
+        endLine = sel.startLineNumber
+      } else {
+        startLine = sel.startLineNumber
+        endLine =
+          sel.endColumn === 1 && sel.endLineNumber > sel.startLineNumber
+            ? sel.endLineNumber - 1
+            : sel.endLineNumber
+      }
+    } else if (activeFile.cursorPosition?.line) {
+      startLine = activeFile.cursorPosition.line
+      endLine = activeFile.cursorPosition.line
+    }
+
+    startLine = Math.max(1, Math.min(startLine, lines.length || 1))
+    endLine = Math.max(startLine, Math.min(endLine, lines.length || 1))
+
+    const selectedCode = lines.slice(startLine - 1, endLine).join('\n')
+    const beforeContext = lines.slice(Math.max(0, startLine - 26), startLine - 1).join('\n')
+    const afterContext = lines.slice(endLine, Math.min(lines.length, endLine + 25)).join('\n')
+
+    setInlineEdit({ startLine, endLine, selectedCode, beforeContext, afterContext })
+    setInlinePrompt('')
+    setInlineError(null)
+    setTimeout(() => inlineInputRef.current?.focus(), 20)
+  }, [activeFile, editorInstance])
+
+  useEffect(() => {
+    const handler = () => openInlineEditBar()
+    window.addEventListener('rustor:inline-edit', handler)
+    return () => window.removeEventListener('rustor:inline-edit', handler)
+  }, [openInlineEditBar])
+
+  const submitInlineEdit = async (e?: React.FormEvent) => {
+    e?.preventDefault()
+    if (!inlineEdit || !activeFile || !inlinePrompt.trim() || inlineBusy) return
+    setInlineBusy(true)
+    setInlineError(null)
+    try {
+      const replacement = await useAIStore.getState().runInlineEdit({
+        code: inlineEdit.selectedCode,
+        instruction: inlinePrompt.trim(),
+        languageId: activeFile.languageId,
+        fileName: activeFile.name,
+        beforeContext: inlineEdit.beforeContext,
+        afterContext: inlineEdit.afterContext,
+      })
+
+      const originalContent = activeFile.content
+      const lines = originalContent.split('\n')
+      const nextLines = [
+        ...lines.slice(0, inlineEdit.startLine - 1),
+        ...replacement.split('\n'),
+        ...lines.slice(inlineEdit.endLine),
+      ]
+      const updatedContent = nextLines.join('\n')
+
+      if (!activeFile.isUntitled) {
+        await workspace.writeFile(activeFile.path, updatedContent)
+      }
+      updateFileContent(activeFile.path, updatedContent)
+      if (!activeFile.isUntitled) {
+        workspace.markFileDirty(activeFile.path, false)
+      }
+      workspace.setFileAIState(activeFile.path, 'pending-review', originalContent)
+      setInlineEdit(null)
+      setInlinePrompt('')
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setInlineBusy(false)
+    }
+  }
 
   // Sync breakpoint decorations and read-only mode when switching active file
   useEffect(() => {
@@ -522,6 +626,13 @@ export function EditorComponent({ file, onSave, onClose }: EditorProps) {
         }
       })
 
+      // Bind Ctrl+K / Cmd+K inside Monaco for AI Inline Edit
+      if (monaco?.KeyMod?.CtrlCmd && monaco?.KeyCode?.KeyK) {
+        editor.addCommand?.(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyK, () => {
+          window.dispatchEvent(new CustomEvent('rustor:inline-edit'))
+        })
+      }
+
       const editorCfg = mergedSettings?.editor
       editor.updateOptions({
         readOnly: Boolean(activeFile?.isBinary),
@@ -623,6 +734,85 @@ export function EditorComponent({ file, onSave, onClose }: EditorProps) {
       />
 
       <div className="flex-1 flex flex-col relative min-h-0 min-w-0">
+        {inlineEdit && (
+          <div
+            data-testid="ai-inline-edit-bar"
+            className="absolute left-1/2 top-3 z-30 w-[min(560px,calc(100%-24px))] -translate-x-1/2 rounded-xl border border-[#3a4b68] bg-[#1c212b]/95 p-2.5 shadow-2xl backdrop-blur"
+          >
+            <form onSubmit={e => void submitInlineEdit(e)} className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 shrink-0 text-[#a8c7fa]" />
+              <span className="shrink-0 rounded bg-[#283347] px-1.5 py-0.5 font-mono text-[10.5px] text-[#9ed0ff]">
+                {inlineEdit.startLine === inlineEdit.endLine
+                  ? `Ln ${inlineEdit.startLine}`
+                  : `Ln ${inlineEdit.startLine}–${inlineEdit.endLine}`}
+              </span>
+              <input
+                ref={inlineInputRef}
+                type="text"
+                value={inlinePrompt}
+                disabled={inlineBusy}
+                onChange={e => setInlinePrompt(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    setInlineEdit(null)
+                    editorInstance?.focus?.()
+                  }
+                }}
+                placeholder="Edit code with AI... (Enter to generate, Esc to cancel)"
+                aria-label="Inline AI Edit Prompt"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[#ececec] placeholder:text-[#848d9c] outline-none disabled:opacity-60"
+              />
+              {aiSelectedModel && (
+                <span
+                  title={`${aiProvider}: ${aiSelectedModel}`}
+                  className="hidden sm:inline-block max-w-[120px] truncate rounded bg-[#252b36] px-1.5 py-0.5 font-mono text-[10px] text-[#9aa3b2]"
+                >
+                  {aiSelectedModel.split('/').pop()}
+                </span>
+              )}
+              <button
+                type="submit"
+                disabled={!inlinePrompt.trim() || inlineBusy}
+                aria-label="Generate Inline Edit"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#2e7cf6] text-white hover:bg-[#3d88ff] disabled:opacity-40 transition-colors"
+              >
+                {inlineBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ArrowRight className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label="Close Inline Edit"
+                onClick={() => {
+                  setInlineEdit(null)
+                  editorInstance?.focus?.()
+                }}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-[#9aa3b2] hover:bg-[#2c3340] hover:text-white transition-colors"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </form>
+            {inlineError && (
+              <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-[#ff6b6b]/35 bg-[#ff6b6b]/10 px-2.5 py-1.5 text-[11px] text-[#ff9b9b]">
+                <span className="truncate">{inlineError}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    useUIStore.getState().setAIChatOpen(true)
+                    setInlineEdit(null)
+                  }}
+                  className="shrink-0 font-medium text-[#a8c7fa] hover:underline"
+                >
+                  Open AI Chat
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {(activeFile.aiStatus === 'creating' || activeFile.aiStatus === 'editing') && (
           <div className="flex items-center gap-2 border-b border-[#2e7cf6]/30 bg-[#142033] px-3 py-1.5 text-[11.5px] text-[#9ed0ff] shrink-0">
             <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />

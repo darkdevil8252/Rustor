@@ -41,9 +41,14 @@ import {
   FileSymlink,
   RefreshCcw,
   Home,
+  Loader2,
   Maximize2,
+  Minus,
+  Plus,
+  Sparkles,
 } from 'lucide-react'
 import { useWorkspaceStore } from '../store/workspace'
+import { useAIStore } from '../store/ai'
 import { useUIStore } from '../store/ui'
 import { FileNode, OpenFile } from '../store/workspace'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -602,49 +607,176 @@ const MenuDivider = () => (
 
 // Source Control Component
 const SourceControlComponent = () => {
-  const { rootPath, refreshFileTree } = useWorkspaceStore()
-  const { setActiveSidebarTab } = useUIStore()
+  const { rootPath, openFile, refreshFileTree } = useWorkspaceStore()
   const { showToast } = useToast()
-  const [changes, setChanges] = useState<Array<{
-    path: string
-    status: 'staged' | 'unstaged'
-    gitStatus: GitStatus
-  }>>([])
+  const [changes, setChanges] = useState<
+    Array<{
+      path: string
+      status: 'staged' | 'unstaged'
+      gitStatus: GitStatus
+    }>
+  >([])
   const [commitMessage, setCommitMessage] = useState('')
   const [isLoading, setIsLoading] = useState(false)
+  const [isGeneratingMsg, setIsGeneratingMsg] = useState(false)
+  const [isRepoMissing, setIsRepoMissing] = useState(false)
   const [branch, setBranch] = useState('main')
+  const [branches, setBranches] = useState<Array<{ name: string; isCurrent: boolean }>>([])
+  const [showBranchMenu, setShowBranchMenu] = useState(false)
+  const [newBranchName, setNewBranchName] = useState('')
+  const [commits, setCommits] = useState<
+    Array<{ id: string; shortId: string; summary: string; author: string; timestamp: number }>
+  >([])
+  const [showHistory, setShowHistory] = useState(false)
+  const [expandedDiffKey, setExpandedDiffKey] = useState<string | null>(null)
+  const [diffTextByKey, setDiffTextByKey] = useState<Record<string, string>>({})
 
   const fetchGitStatus = useCallback(async () => {
     if (!rootPath) return
     try {
       setIsLoading(true)
-      const status = await invoke<Array<{ path: string; status: string; gitStatus: string }>>('git_status', { repoPath: rootPath })
-      setChanges(status.map(s => ({ 
-        path: s.path, 
-        status: s.status === 'staged' ? 'staged' : 'unstaged', 
-        gitStatus: s.gitStatus as GitStatus 
-      })))
-      
-      const branchName = await invoke<string>('git_branch', { repoPath: rootPath }).catch(() => 'main')
-      setBranch(branchName)
+      const status = await invoke<Array<{ path: string; status: string; gitStatus: string }>>(
+        'git_status',
+        { repoPath: rootPath }
+      )
+      setIsRepoMissing(false)
+      setChanges(
+        (status ?? []).map(s => ({
+          path: s.path,
+          status: s.status === 'staged' ? 'staged' : 'unstaged',
+          gitStatus: s.gitStatus as GitStatus,
+        }))
+      )
+
+      const branchName = await invoke<string>('git_branch', { repoPath: rootPath }).catch(
+        () => 'main'
+      )
+      setBranch(branchName || 'main')
+
+      const branchList = await invoke<Array<{ name: string; isCurrent: boolean }>>(
+        'git_branches',
+        { repoPath: rootPath }
+      ).catch(() => [])
+      if (Array.isArray(branchList)) setBranches(branchList)
+
+      const logList = await invoke<
+        Array<{ id: string; shortId: string; summary: string; author: string; timestamp: number }>
+      >('git_log', { repoPath: rootPath, limit: 15 }).catch(() => [])
+      if (Array.isArray(logList)) setCommits(logList)
     } catch (err) {
-      console.error('Failed to fetch git status:', err)
+      const msg = String(err)
+      if (/not found|could not find repository|not a git/i.test(msg)) {
+        setIsRepoMissing(true)
+        setChanges([])
+        setCommits([])
+      } else {
+        console.error('Failed to fetch git status:', err)
+      }
     } finally {
       setIsLoading(false)
     }
   }, [rootPath])
 
   useEffect(() => {
-    fetchGitStatus()
-    const unlisten = listen('file-changed', () => fetchGitStatus())
-    return () => { unlisten.then(fn => fn()) }
+    void fetchGitStatus()
+    const unlisten = listen('file-changed', () => void fetchGitStatus())
+    return () => {
+      void unlisten.then(fn => fn())
+    }
   }, [fetchGitStatus])
+
+  const handleInitRepo = async () => {
+    if (!rootPath) return
+    try {
+      await invoke('git_init', { repoPath: rootPath })
+      showToast({ type: 'success', title: 'Initialized Git repository' })
+      await fetchGitStatus()
+    } catch (err) {
+      showToast({ type: 'error', title: 'Git init failed', message: String(err) })
+    }
+  }
+
+  const handleSwitchBranch = async (name: string, create = false) => {
+    if (!rootPath || !name.trim()) return
+    try {
+      await invoke('git_switch_branch', {
+        repoPath: rootPath,
+        branchName: name.trim(),
+        create,
+      })
+      setShowBranchMenu(false)
+      setNewBranchName('')
+      showToast({
+        type: 'success',
+        title: create ? 'Created & switched branch' : 'Switched branch',
+        message: name.trim(),
+      })
+      await refreshFileTree()
+      await fetchGitStatus()
+    } catch (err) {
+      showToast({ type: 'error', title: 'Branch switch failed', message: String(err) })
+    }
+  }
+
+  const toggleFileDiff = async (path: string, isStaged: boolean) => {
+    if (!rootPath) return
+    const key = `${isStaged ? 'staged' : 'unstaged'}:${path}`
+    if (expandedDiffKey === key) {
+      setExpandedDiffKey(null)
+      return
+    }
+    setExpandedDiffKey(key)
+    try {
+      const diff = await invoke<string>('get_git_diff', {
+        path: rootPath,
+        filePath: path,
+        staged: isStaged,
+      })
+      setDiffTextByKey(prev => ({ ...prev, [key]: diff || '(No textual diff)' }))
+    } catch (err) {
+      setDiffTextByKey(prev => ({ ...prev, [key]: `Failed to load diff: ${String(err)}` }))
+    }
+  }
+
+  const handleOpenRepoFile = (relPath: string) => {
+    if (!rootPath) return
+    void openFile(joinPath(rootPath, relPath))
+  }
+
+  const handleGenerateCommitMessage = async () => {
+    if (!rootPath || isGeneratingMsg) return
+    setIsGeneratingMsg(true)
+    try {
+      const hasStaged = changes.some(c => c.status === 'staged')
+      const diff = await invoke<string>('get_git_diff', {
+        path: rootPath,
+        filePath: '',
+        staged: hasStaged,
+      })
+      const summary =
+        diff && diff.trim()
+          ? diff
+          : changes.map(c => `${c.gitStatus || c.status}: ${c.path}`).join('\n')
+      const generated = await useAIStore.getState().generateCommitMessage(summary)
+      if (generated) {
+        setCommitMessage(generated)
+      }
+    } catch (err) {
+      showToast({
+        type: 'error',
+        title: 'AI commit message failed',
+        message: err instanceof Error ? err.message : String(err),
+      })
+    } finally {
+      setIsGeneratingMsg(false)
+    }
+  }
 
   const stageFile = async (path: string) => {
     try {
       await invoke('git_add', { repoPath: rootPath, paths: [path] })
       showToast({ type: 'success', title: 'Staged', message: path })
-      fetchGitStatus()
+      await fetchGitStatus()
     } catch (err) {
       showToast({ type: 'error', title: 'Failed to stage', message: String(err) })
     }
@@ -654,7 +786,7 @@ const SourceControlComponent = () => {
     try {
       await invoke('git_reset', { repoPath: rootPath, paths: [path] })
       showToast({ type: 'success', title: 'Unstaged', message: path })
-      fetchGitStatus()
+      await fetchGitStatus()
     } catch (err) {
       showToast({ type: 'error', title: 'Failed to unstage', message: String(err) })
     }
@@ -664,7 +796,7 @@ const SourceControlComponent = () => {
     try {
       await invoke('git_reset', { repoPath: rootPath, paths: ['.'] })
       showToast({ type: 'success', title: 'Unstaged all changes' })
-      fetchGitStatus()
+      await fetchGitStatus()
     } catch (err) {
       showToast({ type: 'error', title: 'Failed to unstage all', message: String(err) })
     }
@@ -674,7 +806,7 @@ const SourceControlComponent = () => {
     try {
       await invoke('git_add', { repoPath: rootPath, paths: ['.'] })
       showToast({ type: 'success', title: 'Staged all changes' })
-      fetchGitStatus()
+      await fetchGitStatus()
     } catch (err) {
       showToast({ type: 'error', title: 'Failed to stage all', message: String(err) })
     }
@@ -686,10 +818,14 @@ const SourceControlComponent = () => {
       return
     }
     try {
+      if (!changes.some(c => c.status === 'staged') && changes.length > 0) {
+        await invoke('git_add', { repoPath: rootPath, paths: ['.'] })
+      }
       await invoke('git_commit', { repoPath: rootPath, message: commitMessage })
       showToast({ type: 'success', title: 'Committed successfully' })
       setCommitMessage('')
-      fetchGitStatus()
+      setExpandedDiffKey(null)
+      await fetchGitStatus()
     } catch (err) {
       showToast({ type: 'error', title: 'Commit failed', message: String(err) })
     }
@@ -700,7 +836,8 @@ const SourceControlComponent = () => {
     try {
       await invoke('git_checkout', { repoPath: rootPath, paths: [path] })
       showToast({ type: 'success', title: 'Changes discarded', message: path })
-      fetchGitStatus()
+      await refreshFileTree()
+      await fetchGitStatus()
     } catch (err) {
       showToast({ type: 'error', title: 'Failed to discard', message: String(err) })
     }
@@ -709,121 +846,359 @@ const SourceControlComponent = () => {
   const stagedChanges = changes.filter(c => c.status === 'staged')
   const unstagedChanges = changes.filter(c => c.status === 'unstaged')
 
+  const renderDiffSnippet = (key: string) => {
+    if (expandedDiffKey !== key) return null
+    const raw = diffTextByKey[key]
+    if (!raw) {
+      return (
+        <div className="mx-1 mb-1.5 rounded border border-border bg-primary p-2 text-[11px] text-foreground-muted">
+          Loading diff...
+        </div>
+      )
+    }
+    return (
+      <div
+        data-testid="git-inline-diff"
+        className="mx-1 mb-1.5 max-h-48 overflow-auto rounded border border-border bg-primary p-2 font-mono text-[10.5px] leading-relaxed"
+      >
+        {raw.split('\n').map((line, i) => {
+          const cls = line.startsWith('+')
+            ? 'bg-success/15 text-success'
+            : line.startsWith('-')
+              ? 'bg-error/15 text-error'
+              : line.startsWith('@@')
+                ? 'text-accent-blue'
+                : 'text-foreground-secondary'
+          return (
+            <div key={i} className={`whitespace-pre px-1 ${cls}`}>
+              {line || ' '}
+            </div>
+          )
+        })}
+      </div>
+    )
+  }
+
+  if (!rootPath) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full bg-secondary p-4 text-center text-foreground-muted">
+        <GitBranch className="w-10 h-10 mb-3 opacity-35" />
+        <p className="text-xs mb-3">Open a folder to manage Git source control.</p>
+        <button
+          type="button"
+          onClick={() => void handleOpenFolder()}
+          className="px-3 py-1.5 text-xs bg-accent-blue text-white rounded hover:bg-accent-blue-hover transition-colors"
+        >
+          Open Folder
+        </button>
+      </div>
+    )
+  }
+
+  if (isRepoMissing) {
+    return (
+      <div className="flex flex-col items-center justify-center h-full bg-secondary p-4 text-center text-foreground-muted">
+        <GitBranch className="w-10 h-10 mb-3 opacity-35" />
+        <p className="text-xs mb-3">The open folder does not have a Git repository yet.</p>
+        <button
+          type="button"
+          onClick={() => void handleInitRepo()}
+          className="px-3 py-1.5 text-xs font-medium bg-accent-blue text-white rounded hover:bg-accent-blue-hover transition-colors"
+        >
+          Initialize Repository
+        </button>
+      </div>
+    )
+  }
+
   return (
-    <div className="flex flex-col h-full bg-secondary">
-      {/* Header */}
-      <div className="flex items-center justify-between p-2 border-b border-border">
-        <div className="flex items-center gap-2">
-          <h3 className="text-xs font-medium text-foreground-secondary uppercase tracking-wider">SOURCE CONTROL</h3>
-          <span className="text-[10px] px-1.5 py-0.5 bg-accent-blue/20 text-accent-blue rounded">
-            {branch}
-          </span>
-        </div>
-        <div className="flex items-center gap-1">
+    <div className="flex flex-col h-full bg-secondary" data-testid="source-control-panel">
+      {/* Header + Branch Switcher */}
+      <div className="relative flex items-center justify-between px-2.5 py-2 border-b border-border">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <h3 className="text-[11px] font-semibold text-foreground-secondary uppercase tracking-wider shrink-0">
+            SOURCE CONTROL
+          </h3>
           <button
-            className="p-1.5 rounded hover:bg-hover transition-colors focus-ring"
-            onClick={fetchGitStatus}
-            disabled={isLoading}
-            title="Refresh"
+            type="button"
+            aria-label="Switch Git Branch"
+            onClick={() => setShowBranchMenu(prev => !prev)}
+            className="flex items-center gap-1 truncate text-[10.5px] px-1.5 py-0.5 bg-accent-blue/15 text-accent-blue hover:bg-accent-blue/25 rounded transition-colors"
+            title="Switch or create branch"
           >
-            <RefreshCw className={`w-4 h-4 text-foreground-muted ${isLoading ? 'animate-spin' : ''}`} />
+            <GitBranch className="w-3 h-3 shrink-0" />
+            <span className="truncate max-w-[100px]">{branch}</span>
+            <ChevronDown className="w-2.5 h-2.5 shrink-0" />
           </button>
         </div>
+        <button
+          type="button"
+          className="p-1 rounded hover:bg-hover transition-colors focus-ring shrink-0"
+          onClick={() => void fetchGitStatus()}
+          disabled={isLoading}
+          title="Refresh Git Status"
+          aria-label="Refresh Git Status"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 text-foreground-muted ${isLoading ? 'animate-spin' : ''}`} />
+        </button>
+
+        {showBranchMenu && (
+          <div
+            role="dialog"
+            aria-label="Git Branches"
+            className="absolute left-2 right-2 top-full mt-1 z-40 rounded-lg border border-border bg-secondary p-1.5 shadow-2xl space-y-1.5"
+          >
+            <form
+              onSubmit={e => {
+                e.preventDefault()
+                if (newBranchName.trim()) {
+                  void handleSwitchBranch(newBranchName, true)
+                }
+              }}
+              className="flex items-center gap-1"
+            >
+              <input
+                type="text"
+                value={newBranchName}
+                onChange={e => setNewBranchName(e.target.value)}
+                placeholder="New branch name..."
+                aria-label="New branch name"
+                className="flex-1 min-w-0 px-2 py-1 text-xs bg-tertiary border border-border rounded outline-none focus:border-border-focus"
+              />
+              <button
+                type="submit"
+                disabled={!newBranchName.trim()}
+                className="px-2 py-1 text-[11px] bg-accent-blue text-white rounded disabled:opacity-40"
+              >
+                Create
+              </button>
+            </form>
+            {branches.length > 0 && (
+              <div className="max-h-36 overflow-y-auto space-y-0.5 border-t border-border pt-1">
+                {branches.map(b => (
+                  <button
+                    key={b.name}
+                    type="button"
+                    onClick={() => void handleSwitchBranch(b.name, false)}
+                    className={`flex w-full items-center justify-between rounded px-2 py-1 text-xs transition-colors ${
+                      b.isCurrent
+                        ? 'bg-accent-blue/20 text-accent-blue font-medium'
+                        : 'text-foreground hover:bg-hover'
+                    }`}
+                  >
+                    <span className="truncate">{b.name}</span>
+                    {b.isCurrent && <span className="text-[10px]">current</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Commit Input */}
-      <div className="p-2 border-b border-border">
-        <textarea
-          value={commitMessage}
-          onChange={(e) => setCommitMessage(e.target.value)}
-          placeholder="Message (Ctrl+Enter to commit)"
-          onKeyDown={(e) => { if (e.ctrlKey && e.key === 'Enter') commit() }}
-          className="w-full px-2 py-1.5 text-sm bg-tertiary border border-border rounded focus:border-border-focus focus:ring-1 focus:ring-border-focus outline-none min-h-[60px] resize-y"
-          spellCheck={false}
-        />
-        <div className="flex items-center justify-end gap-2 mt-1.5">
+      {/* Commit Input + AI Generate Button */}
+      <div className="p-2 border-b border-border space-y-1.5">
+        <div className="relative">
+          <textarea
+            value={commitMessage}
+            onChange={e => setCommitMessage(e.target.value)}
+            placeholder="Message (Ctrl+Enter to commit)"
+            aria-label="Commit Message"
+            onKeyDown={e => {
+              if (e.ctrlKey && e.key === 'Enter') void commit()
+            }}
+            className="w-full px-2 py-1.5 pr-7 text-xs bg-tertiary border border-border rounded focus:border-border-focus outline-none min-h-[56px] resize-y"
+            spellCheck={false}
+          />
           <button
-            onClick={commit}
-            disabled={!commitMessage.trim() || isLoading}
-            className="px-3 py-1.5 text-sm bg-accent-blue text-white rounded hover:bg-accent-blue-hover transition-colors disabled:opacity-50 btn-interactive"
+            type="button"
+            onClick={() => void handleGenerateCommitMessage()}
+            disabled={isGeneratingMsg || changes.length === 0}
+            title="Generate commit message with AI"
+            aria-label="Generate Commit Message with AI"
+            className="absolute right-1.5 top-1.5 rounded p-1 text-foreground-muted hover:bg-hover hover:text-accent-blue disabled:opacity-40 transition-colors"
           >
-            <CheckSquare className="w-3 h-3 mr-1" />
-            Commit
+            {isGeneratingMsg ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-accent-blue" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5" />
+            )}
           </button>
         </div>
+        <button
+          type="button"
+          onClick={() => void commit()}
+          disabled={!commitMessage.trim() || isLoading || changes.length === 0}
+          className="flex w-full items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-accent-blue text-white rounded hover:bg-accent-blue-hover transition-colors disabled:opacity-50"
+        >
+          <GitCommit className="w-3.5 h-3.5" />
+          <span>Commit</span>
+        </button>
       </div>
 
-      {/* Changes */}
-      <div className="flex-1 overflow-y-auto p-2">
+      {/* Changes & History */}
+      <div className="flex-1 overflow-y-auto p-1.5 space-y-2">
         {changes.length === 0 && !isLoading ? (
-          <div className="flex flex-col items-center justify-center h-full text-center text-foreground-muted">
-            <GitBranch className="w-12 h-12 mb-4 opacity-30" />
-            <p className="text-sm mb-2">No changes</p>
-            <p className="text-xs">Initialize a repository or make changes to files</p>
+          <div className="flex flex-col items-center justify-center py-10 text-center text-foreground-muted">
+            <GitBranch className="w-9 h-9 mb-2.5 opacity-30" />
+            <p className="text-xs font-medium mb-0.5">No changes</p>
+            <p className="text-[11px]">Working tree is clean</p>
           </div>
         ) : (
           <>
             {stagedChanges.length > 0 && (
-              <div className="mb-3 animate-slide-down">
-                <div className="flex items-center justify-between px-2 py-1 text-xs font-medium text-foreground-secondary uppercase tracking-wider">
+              <div>
+                <div className="flex items-center justify-between px-1.5 py-1 text-[10.5px] font-semibold text-foreground-secondary uppercase tracking-wider">
                   <span>Staged Changes ({stagedChanges.length})</span>
                   <button
-                    onClick={unstageAll}
-                    className="text-foreground-muted hover:text-foreground transition-colors text-[11px]"
+                    type="button"
+                    onClick={() => void unstageAll()}
+                    className="p-0.5 text-foreground-muted hover:text-foreground rounded hover:bg-hover transition-colors"
                     title="Unstage All"
+                    aria-label="Unstage All"
                   >
-                    <MinusSquare className="w-3 h-3" />
+                    <MinusSquare className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                {stagedChanges.map(change => (
-                  <button
-                    key={change.path}
-                    onClick={() => unstageFile(change.path)}
-                    className="w-full flex items-center gap-2 px-2 py-1.5 text-left hover:bg-hover rounded transition-colors list-item"
-                  >
-                    <span className="w-5 h-5 flex items-center justify-center text-success">
-                      {gitStatusBadges[change.gitStatus]}
-                    </span>
-                    <span className="flex-1 truncate text-sm text-foreground">{change.path}</span>
-                  </button>
-                ))}
+                {stagedChanges.map(change => {
+                  const key = `staged:${change.path}`
+                  return (
+                    <div key={key}>
+                      <div className="group flex items-center gap-1.5 px-1.5 py-1 hover:bg-hover rounded transition-colors">
+                        <button
+                          type="button"
+                          onClick={() => void toggleFileDiff(change.path, true)}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                          title="Click to toggle inline diff"
+                        >
+                          <span className="shrink-0">{gitStatusBadges[change.gitStatus]}</span>
+                          <span className="truncate text-xs text-foreground">{change.path}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenRepoFile(change.path)}
+                          className="p-1 text-foreground-muted hover:text-foreground rounded opacity-0 group-hover:opacity-100 transition-opacity"
+                          title="Open File"
+                          aria-label={`Open ${change.path}`}
+                        >
+                          <File className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void unstageFile(change.path)}
+                          className="p-1 text-foreground-muted hover:text-foreground rounded"
+                          title="Unstage Changes"
+                          aria-label={`Unstage ${change.path}`}
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                      </div>
+                      {renderDiffSnippet(key)}
+                    </div>
+                  )
+                })}
               </div>
             )}
 
             {unstagedChanges.length > 0 && (
-              <div className="animate-slide-down">
-                <div className="flex items-center justify-between px-2 py-1 text-xs font-medium text-foreground-secondary uppercase tracking-wider">
+              <div>
+                <div className="flex items-center justify-between px-1.5 py-1 text-[10.5px] font-semibold text-foreground-secondary uppercase tracking-wider">
                   <span>Changes ({unstagedChanges.length})</span>
                   <button
-                    onClick={stageAll}
-                    className="text-foreground-muted hover:text-foreground transition-colors text-[11px]"
+                    type="button"
+                    onClick={() => void stageAll()}
+                    className="p-0.5 text-foreground-muted hover:text-foreground rounded hover:bg-hover transition-colors"
                     title="Stage All"
+                    aria-label="Stage All"
                   >
-                    <CheckSquare className="w-3 h-3" />
+                    <CheckSquare className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                {unstagedChanges.map(change => (
-                  <button
-                    key={change.path}
-                    onClick={() => stageFile(change.path)}
-                    className="w-full flex items-center gap-2 px-2 py-1.5 text-left hover:bg-hover rounded transition-colors list-item"
-                  >
-                    <span className="w-5 h-5 flex items-center justify-center">
-                      {gitStatusBadges[change.gitStatus]}
-                    </span>
-                    <span className="flex-1 truncate text-sm text-foreground">{change.path}</span>
-                    <button
-                      onClick={(e) => { e.stopPropagation(); discardChanges(change.path) }}
-                      className="p-1 text-foreground-muted hover:text-error transition-colors rounded opacity-0 group-hover:opacity-100"
-                      title="Discard Changes"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </button>
-                ))}
+                {unstagedChanges.map(change => {
+                  const key = `unstaged:${change.path}`
+                  return (
+                    <div key={key}>
+                      <div className="group flex items-center gap-1.5 px-1.5 py-1 hover:bg-hover rounded transition-colors">
+                        <button
+                          type="button"
+                          onClick={() => void toggleFileDiff(change.path, false)}
+                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                          title="Click to toggle inline diff"
+                        >
+                          <span className="shrink-0">{gitStatusBadges[change.gitStatus]}</span>
+                          <span className="truncate text-xs text-foreground">{change.path}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenRepoFile(change.path)}
+                          className="p-1 text-foreground-muted hover:text-foreground rounded opacity-0 group-hover:opacity-100 transition-opacity"
+                          title="Open File"
+                          aria-label={`Open ${change.path}`}
+                        >
+                          <File className="w-3 h-3" />
+                        </button>
+                        {change.gitStatus !== 'untracked' && (
+                          <button
+                            type="button"
+                            onClick={() => void discardChanges(change.path)}
+                            className="p-1 text-foreground-muted hover:text-error rounded opacity-0 group-hover:opacity-100 transition-opacity"
+                            title="Discard Changes"
+                            aria-label={`Discard ${change.path}`}
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void stageFile(change.path)}
+                          className="p-1 text-foreground-muted hover:text-success rounded"
+                          title="Stage Changes"
+                          aria-label={`Stage ${change.path}`}
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                      </div>
+                      {renderDiffSnippet(key)}
+                    </div>
+                  )
+                })}
               </div>
             )}
           </>
+        )}
+
+        {/* Recent Commits Section */}
+        {commits.length > 0 && (
+          <div className="border-t border-border pt-1.5">
+            <button
+              type="button"
+              onClick={() => setShowHistory(prev => !prev)}
+              className="flex w-full items-center justify-between px-1.5 py-1 text-[10.5px] font-semibold text-foreground-secondary uppercase tracking-wider hover:text-foreground"
+            >
+              <span>Recent Commits ({commits.length})</span>
+              <ChevronRight
+                className={`w-3.5 h-3.5 transition-transform ${showHistory ? 'rotate-90' : ''}`}
+              />
+            </button>
+            {showHistory && (
+              <div className="mt-1 space-y-1">
+                {commits.map(c => (
+                  <div
+                    key={c.id}
+                    className="rounded px-2 py-1 text-xs hover:bg-hover transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="truncate font-medium text-foreground">{c.summary}</span>
+                      <span className="shrink-0 font-mono text-[10px] text-accent-blue">
+                        {c.shortId}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-foreground-muted truncate">{c.author}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         )}
       </div>
     </div>

@@ -1346,6 +1346,362 @@ pub async fn ai_run_command(
     }
 }
 
+// ============================================================================
+// OS Keychain / DPAPI Secure API Key Vault
+// ============================================================================
+
+fn vault_file_path() -> Result<std::path::PathBuf, String> {
+    let base = directories::ProjectDirs::from("com", "rustor", "Rustor")
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("rustor-config"));
+    std::fs::create_dir_all(&base)
+        .map_err(|e| format!("Failed to create config directory: {e}"))?;
+    Ok(base.join("ai_credentials.vault.json"))
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if hex.len() % 2 != 0 {
+        return Err("Invalid hex length in vault".to_string());
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&hex[i..i + 2], 16)
+                .map_err(|e| format!("Invalid hex byte in vault: {e}"))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+mod win_dpapi {
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *mut core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *mut core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let mut buf = plain.to_vec();
+        let in_blob = DataBlob {
+            cb_data: buf.len() as u32,
+            pb_data: buf.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("Windows DPAPI CryptProtectData failed".to_string());
+        }
+        let slice =
+            unsafe { core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+        let result = slice.to_vec();
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+        }
+        Ok(result)
+    }
+
+    pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let mut buf = cipher.to_vec();
+        let in_blob = DataBlob {
+            cb_data: buf.len() as u32,
+            pb_data: buf.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("Windows DPAPI CryptUnprotectData failed".to_string());
+        }
+        let slice =
+            unsafe { core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+        let result = slice.to_vec();
+        unsafe {
+            LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+        }
+        Ok(result)
+    }
+}
+
+fn protect_secret_for_os(provider: &str, secret: &str) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = provider;
+        let encrypted = win_dpapi::protect(secret.as_bytes())?;
+        return Ok(format!("dpapi:{}", bytes_to_hex(&encrypted)));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                "com.rustor.ai-api-key",
+                "-a",
+                provider,
+                "-w",
+                secret,
+            ])
+            .output();
+        if let Ok(out) = status {
+            if out.status.success() {
+                return Ok(format!("keychain:{provider}"));
+            }
+        }
+        return Ok(format!("hex:{}", bytes_to_hex(secret.as_bytes())));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("secret-tool")
+            .args([
+                "store",
+                "--label=Rustor AI API Key",
+                "service",
+                "com.rustor.ai-api-key",
+                "account",
+                provider,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(secret.as_bytes());
+            }
+            if let Ok(st) = child.wait() {
+                if st.success() {
+                    return Ok(format!("secret-tool:{provider}"));
+                }
+            }
+        }
+        Ok(format!("hex:{}", bytes_to_hex(secret.as_bytes())))
+    }
+}
+
+fn unprotect_secret_for_os(provider: &str, stored: &str) -> Option<String> {
+    if let Some(hex) = stored.strip_prefix("dpapi:") {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = provider;
+            let cipher = hex_to_bytes(hex).ok()?;
+            let plain = win_dpapi::unprotect(&cipher).ok()?;
+            return String::from_utf8(plain).ok();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (provider, hex);
+            return None;
+        }
+    }
+    if stored.starts_with("keychain:") {
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("/usr/bin/security")
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    "com.rustor.ai-api-key",
+                    "-a",
+                    provider,
+                    "-w",
+                ])
+                .output()
+                .ok()?;
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+            }
+        }
+        return None;
+    }
+    if stored.starts_with("secret-tool:") {
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let out = std::process::Command::new("secret-tool")
+                .args([
+                    "lookup",
+                    "service",
+                    "com.rustor.ai-api-key",
+                    "account",
+                    provider,
+                ])
+                .output()
+                .ok()?;
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(hex) = stored.strip_prefix("hex:") {
+        let bytes = hex_to_bytes(hex).ok()?;
+        return String::from_utf8(bytes).ok();
+    }
+    None
+}
+
+fn delete_os_keychain_entry(provider: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/security")
+            .args([
+                "delete-generic-password",
+                "-s",
+                "com.rustor.ai-api-key",
+                "-a",
+                provider,
+            ])
+            .output();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("secret-tool")
+            .args([
+                "clear",
+                "service",
+                "com.rustor.ai-api-key",
+                "account",
+                provider,
+            ])
+            .output();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = provider;
+    }
+}
+
+fn read_vault_map(path: &std::path::Path) -> HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_vault_map(path: &std::path::Path, map: &HashMap<String, String>) -> Result<(), String> {
+    let serialized =
+        serde_json::to_string_pretty(map).map_err(|e| format!("Vault serialize error: {e}"))?;
+    std::fs::write(path, serialized).map_err(|e| format!("Vault write error: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+#[command]
+pub async fn ai_store_api_key(provider: String, api_key: String) -> Result<(), String> {
+    let provider_id = provider.trim().to_lowercase();
+    if provider_id.is_empty() {
+        return Err("Provider id cannot be empty.".to_string());
+    }
+    let path = vault_file_path()?;
+    let mut map = read_vault_map(&path);
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        delete_os_keychain_entry(&provider_id);
+        map.remove(&provider_id);
+    } else {
+        let protected = protect_secret_for_os(&provider_id, trimmed)?;
+        map.insert(provider_id, protected);
+    }
+    write_vault_map(&path, &map)
+}
+
+#[command]
+pub async fn ai_load_api_keys() -> Result<HashMap<String, String>, String> {
+    let path = vault_file_path()?;
+    let raw_map = read_vault_map(&path);
+    let mut result = HashMap::new();
+    for (provider, stored) in raw_map {
+        if let Some(secret) = unprotect_secret_for_os(&provider, &stored) {
+            if !secret.is_empty() {
+                result.insert(provider, secret);
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[command]
+pub async fn ai_delete_api_key(provider: String) -> Result<(), String> {
+    let provider_id = provider.trim().to_lowercase();
+    let path = vault_file_path()?;
+    let mut map = read_vault_map(&path);
+    delete_os_keychain_entry(&provider_id);
+    map.remove(&provider_id);
+    write_vault_map(&path, &map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1461,5 +1817,17 @@ mod tests {
         let (name, desc) = parse_markdown_frontmatter(raw, "fallback");
         assert_eq!(name, "backend-patterns");
         assert_eq!(desc, "Best practices for APIs.");
+    }
+
+    #[test]
+    fn test_os_secret_protect_roundtrip() {
+        let provider = "rustor_unit_test_provider";
+        let secret = "sk-test-secret-roundtrip-98765";
+        let stored = protect_secret_for_os(provider, secret).expect("protect should succeed");
+        assert!(!stored.contains(secret));
+        let restored =
+            unprotect_secret_for_os(provider, &stored).expect("unprotect should succeed");
+        assert_eq!(restored, secret);
+        delete_os_keychain_entry(provider);
     }
 }

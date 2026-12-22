@@ -80,6 +80,9 @@ async fn main() {
             commands::ai::ai_run_command,
             commands::ai::ecc_list_catalog,
             commands::ai::ecc_read_item,
+            commands::ai::ai_store_api_key,
+            commands::ai::ai_load_api_keys,
+            commands::ai::ai_delete_api_key,
             // Git commands
             commands::git::get_git_status,
             commands::git::get_git_diff,
@@ -89,6 +92,10 @@ async fn main() {
             commands::git::git_reset,
             commands::git::git_commit,
             commands::git::git_checkout,
+            commands::git::git_init,
+            commands::git::git_branches,
+            commands::git::git_switch_branch,
+            commands::git::git_log,
             // Terminal commands
             commands::terminal::create_terminal,
             commands::terminal::write_terminal,

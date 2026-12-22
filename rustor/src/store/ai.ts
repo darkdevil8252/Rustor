@@ -363,8 +363,7 @@ function savePersisted(state: {
     const configs: Partial<Record<AIProviderId, PersistedProviderConfig>> = {}
     for (const p of AI_PROVIDERS) {
       const cfg: PersistedProviderConfig = {}
-      const key = state.apiKeysByProvider[p.id]
-      if (state.rememberKey && key) cfg.apiKey = key
+      // Never write plaintext API keys to localStorage — keys live in the OS keychain/DPAPI vault
       const url = state.baseUrlsByProvider[p.id]
       if (url) cfg.baseUrl = url
       const sel = state.selectedModelByProvider[p.id]
@@ -439,8 +438,19 @@ interface AIState {
   activeSkillIds: string[]
   activeRuleIds: string[]
   autoMatchSkills: boolean
+  keychainHydrated: boolean
 
   setProvider: (provider: AIProviderId) => void
+  hydrateApiKeys: () => Promise<void>
+  runInlineEdit: (params: {
+    code: string
+    instruction: string
+    languageId: string
+    fileName: string
+    beforeContext?: string
+    afterContext?: string
+  }) => Promise<string>
+  generateCommitMessage: (diffText: string) => Promise<string>
   loadEccCatalog: (workspaceRoot?: string | null) => Promise<void>
   setActiveAgent: (agentId: string | null) => void
   toggleSkill: (skillId: string) => void
@@ -1182,6 +1192,146 @@ export const useAIStore = create<AIState>((set, get) => {
     activeSkillIds: [],
     activeRuleIds: [],
     autoMatchSkills: true,
+    keychainHydrated: false,
+
+    hydrateApiKeys: async () => {
+      try {
+        const stored = await invoke<Record<string, string>>('ai_load_api_keys')
+        const current = get().apiKeysByProvider
+        const merged: Partial<Record<AIProviderId, string>> = { ...current }
+        if (stored && typeof stored === 'object') {
+          for (const p of AI_PROVIDERS) {
+            const val = stored[p.id]
+            if (typeof val === 'string' && val.trim() && !merged[p.id]) {
+              merged[p.id] = val.trim()
+            }
+          }
+        }
+        // Migrate any legacy plaintext keys that were loaded from localStorage at boot
+        let migratedAny = false
+        if (get().rememberKey) {
+          for (const p of AI_PROVIDERS) {
+            const legacy = initialMaps.apiKeysByProvider[p.id]
+            if (legacy && (!stored || !stored[p.id])) {
+              migratedAny = true
+              await invoke('ai_store_api_key', { provider: p.id, apiKey: legacy }).catch(() => {})
+            }
+          }
+        }
+        set({ apiKeysByProvider: merged, keychainHydrated: true })
+        if (migratedAny || Object.keys(initialMaps.apiKeysByProvider).length > 0) {
+          persistCurrent()
+        }
+      } catch {
+        set({ keychainHydrated: true })
+      }
+    },
+
+    runInlineEdit: async ({
+      code,
+      instruction,
+      languageId,
+      fileName,
+      beforeContext,
+      afterContext,
+    }) => {
+      const {
+        provider,
+        apiKeysByProvider,
+        baseUrlsByProvider,
+        selectedModelByProvider,
+      } = get()
+      const meta = getProviderMeta(provider)
+      const apiKey = (apiKeysByProvider[provider] ?? '').trim()
+      const baseUrl = (baseUrlsByProvider[provider] ?? meta.defaultBaseUrl).trim()
+      const model = (selectedModelByProvider[provider] ?? '').trim()
+
+      if (meta.requiresApiKey && !apiKey) {
+        throw new Error(`Configure your ${meta.label} API key in the AI Chat panel first.`)
+      }
+      if (!model) {
+        throw new Error('Select an AI model in the AI Chat panel first.')
+      }
+
+      const systemPrompt = `You are an inline code editor inside Rustor. Rewrite ONLY the target selection in ${fileName} (${languageId}) according to the user's instruction.
+CRITICAL RULES:
+- Return ONLY the replacement code. Do NOT include explanations, prose, or surrounding unchanged context lines.
+- Preserve exact indentation relative to the surrounding code.
+- If you wrap the code in a single markdown fence, include ONLY the replacement code inside it.`
+
+      const contextParts: string[] = []
+      if (beforeContext?.trim()) {
+        contextParts.push(`Context BEFORE selection (DO NOT repeat in output):\n\`\`\`${languageId}\n${beforeContext}\n\`\`\``)
+      }
+      contextParts.push(`TARGET SELECTION TO EDIT:\n\`\`\`${languageId}\n${code}\n\`\`\``)
+      if (afterContext?.trim()) {
+        contextParts.push(`Context AFTER selection (DO NOT repeat in output):\n\`\`\`${languageId}\n${afterContext}\n\`\`\``)
+      }
+      contextParts.push(`Instruction: ${instruction.trim()}`)
+
+      const resp = await invoke<AiChatApiResponse>('ai_send_chat', {
+        provider,
+        apiKey,
+        baseUrl: baseUrl || null,
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: contextParts.join('\n\n') },
+        ],
+        temperature: 0.1,
+      })
+
+      let raw = (resp?.content ?? '').trim()
+      const fenceMatch = raw.match(/^```[^\n]*\n([\s\S]*?)\n?```$/)
+      if (fenceMatch) {
+        raw = fenceMatch[1]
+      }
+      return raw
+    },
+
+    generateCommitMessage: async (diffText: string) => {
+      const {
+        provider,
+        apiKeysByProvider,
+        baseUrlsByProvider,
+        selectedModelByProvider,
+      } = get()
+      const meta = getProviderMeta(provider)
+      const apiKey = (apiKeysByProvider[provider] ?? '').trim()
+      const baseUrl = (baseUrlsByProvider[provider] ?? meta.defaultBaseUrl).trim()
+      const model = (selectedModelByProvider[provider] ?? '').trim()
+
+      if (meta.requiresApiKey && !apiKey) {
+        throw new Error(`Configure your ${meta.label} API key in the AI Chat panel first.`)
+      }
+      if (!model) {
+        throw new Error('Select an AI model in the AI Chat panel first.')
+      }
+
+      const clipped = diffText.length > 14000 ? diffText.slice(0, 14000) + '\n...(truncated)' : diffText
+      const resp = await invoke<AiChatApiResponse>('ai_send_chat', {
+        provider,
+        apiKey,
+        baseUrl: baseUrl || null,
+        model,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Write a concise, accurate Conventional Commit message (e.g. feat: ..., fix: ..., refactor: ...) for the provided git diff. Output ONLY the commit message text (no markdown fences, no quotes, max 72 chars on the subject line).',
+          },
+          { role: 'user', content: clipped || 'Minor workspace changes' },
+        ],
+        temperature: 0.2,
+      })
+
+      return (resp?.content ?? '')
+        .trim()
+        .replace(/^```[^\n]*\n?/, '')
+        .replace(/\n?```$/, '')
+        .replace(/^["']|["']$/g, '')
+        .trim()
+    },
 
     loadEccCatalog: async workspaceRoot => {
       try {
@@ -1229,6 +1379,19 @@ export const useAIStore = create<AIState>((set, get) => {
 
     setRememberKey: rememberKey => {
       set({ rememberKey })
+      const { apiKeysByProvider } = get()
+      if (!rememberKey) {
+        for (const p of AI_PROVIDERS) {
+          void invoke('ai_delete_api_key', { provider: p.id }).catch(() => {})
+        }
+      } else {
+        for (const p of AI_PROVIDERS) {
+          const k = apiKeysByProvider[p.id]
+          if (k && k.trim()) {
+            void invoke('ai_store_api_key', { provider: p.id, apiKey: k }).catch(() => {})
+          }
+        }
+      }
       persistCurrent()
     },
 
@@ -1238,11 +1401,14 @@ export const useAIStore = create<AIState>((set, get) => {
     },
 
     setApiKey: apiKey => {
-      const { provider, apiKeysByProvider } = get()
+      const { provider, apiKeysByProvider, rememberKey } = get()
       set({
         apiKeysByProvider: { ...apiKeysByProvider, [provider]: apiKey },
         modelsError: null,
       })
+      if (rememberKey) {
+        void invoke('ai_store_api_key', { provider, apiKey }).catch(() => {})
+      }
       persistCurrent()
     },
 
@@ -1253,6 +1419,7 @@ export const useAIStore = create<AIState>((set, get) => {
         modelsByProvider,
         selectedModelByProvider,
       } = get()
+      void invoke('ai_delete_api_key', { provider }).catch(() => {})
       const nextKeys = { ...apiKeysByProvider }
       const nextModels = { ...modelsByProvider }
       const nextSelected = { ...selectedModelByProvider }

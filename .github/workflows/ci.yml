@@ -283,8 +283,12 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/**/*
-            !src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dSYM
+            src-tauri/target/${{ matrix.target }}/release/bundle/deb/Rustor*.deb
+            src-tauri/target/${{ matrix.target }}/release/bundle/rpm/Rustor*.rpm
+            src-tauri/target/${{ matrix.target }}/release/bundle/appimage/Rustor*.AppImage
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/Rustor*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/Rustor*-setup.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/msi/Rustor*.msi
           retention-days: 30
 
   performance-benchmarks:
@@ -354,22 +358,33 @@ jobs:
         with:
           path: ./artifacts
 
+      - name: Collect installer packages
+        run: |
+          mkdir -p ./release-assets
+          find ./artifacts \( \
+            -name "Rustor*.deb" -o \
+            -name "Rustor*.rpm" -o \
+            -name "Rustor*.AppImage" -o \
+            -name "Rustor*.dmg" -o \
+            -name "Rustor*-setup.exe" -o \
+            -name "Rustor*.msi" \
+          \) -type f -exec cp -v {} ./release-assets/ \;
+          ls -lh ./release-assets/
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ github.run_number }}
-          name: Release v${{ github.run_number }}
+          tag_name: v0.2.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Rustor v0.2.${{ github.run_number }}
           body: |
-            Automated release from CI build #${{ github.run_number }}
-            
-            ## Artifacts
-            - Linux: rustor-linux
-            - macOS: rustor-macos
-            - Windows: rustor-windows
-          files: |
-            artifacts/rustor-linux/**
-            artifacts/rustor-macos/**
-            artifacts/rustor-windows/**
+            Automated multi-platform release from CI build #${{ github.run_number }}
+
+            ## Installers
+            - **Windows**: `Rustor_*_x64-setup.exe` (NSIS Setup Wizard) / `.msi`
+            - **macOS (Apple Silicon)**: `Rustor_*_aarch64.dmg`
+            - **Linux (x64)**: `.deb`, `.rpm`, `.AppImage`
+          files: release-assets/*
           draft: false
           prerelease: false
         env:

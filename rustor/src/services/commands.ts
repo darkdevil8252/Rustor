@@ -1290,6 +1290,20 @@ export const COMMAND_DEFINITIONS: AppCommandDefinition[] = [
     execute: () => {},
   },
   {
+    id: 'ai.inlineEdit',
+    aliases: ['editor.action.inlineEdit'],
+    title: 'Inline Edit Selection...',
+    description: 'Edit selected code or current line inline with AI',
+    category: 'AI',
+    defaultShortcut: 'Ctrl+K',
+    keywords: ['ai', 'inline', 'edit', 'rewrite', 'refactor', 'ctrl+k'],
+    isEnabled: () => Boolean(getActiveFile() && !getActiveFile()?.isBinary),
+    disabledReason: () => (!getActiveFile() ? 'Open a text file first' : undefined),
+    execute: () => {
+      window.dispatchEvent(new CustomEvent('rustor:inline-edit'))
+    },
+  },
+  {
     id: 'help.about',
     title: 'About Rustor',
     description: 'Show version and build details for Rustor',

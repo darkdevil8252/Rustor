@@ -1073,7 +1073,9 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
     activeSkillIds,
     activeRuleIds,
     autoMatchSkills,
+    keychainHydrated,
     setProvider,
+    hydrateApiKeys,
     loadEccCatalog,
     setActiveAgent,
     toggleSkill,
@@ -1220,6 +1222,12 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
     document.addEventListener('mousedown', onPointerDown)
     return () => document.removeEventListener('mousedown', onPointerDown)
   }, [])
+
+  useEffect(() => {
+    if (!keychainHydrated) {
+      void hydrateApiKeys()
+    }
+  }, [keychainHydrated, hydrateApiKeys])
 
   useEffect(() => {
     if (!eccLoaded) {
@@ -1923,14 +1931,17 @@ export function AIChatPanel({ className = '' }: { className?: string }) {
           </div>
 
           <div className="flex items-center justify-between gap-2">
-            <label className="flex items-center gap-1.5 text-[11px] text-[#9e9e9e] cursor-pointer">
+            <label
+              title="Encrypted using your OS Keychain / Windows DPAPI vault (never stored in plaintext localStorage)"
+              className="flex items-center gap-1.5 text-[11px] text-[#9e9e9e] cursor-pointer"
+            >
               <input
                 type="checkbox"
                 checked={rememberKey}
                 onChange={e => setRememberKey(e.target.checked)}
                 className="h-3.5 w-3.5 rounded border-[#444] bg-[#1c1c1c] accent-[#3b82f6]"
               />
-              <span>Remember key locally</span>
+              <span>Save key in OS Keychain</span>
             </label>
             {apiKey && (
               <button

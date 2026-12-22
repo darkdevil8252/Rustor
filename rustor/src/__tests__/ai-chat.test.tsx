@@ -516,4 +516,74 @@ describe('BYOK AI Chat Panel', () => {
     expect(screen.getByRole('option', { name: /app\.ts/ })).toBeInTheDocument()
     expect(screen.getByRole('option', { name: /utils\.ts/ })).toBeInTheDocument()
   })
+
+  it('stores API keys in OS Keychain without exposing plaintext in localStorage', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'ai_load_api_keys') {
+        return { anthropic: 'sk-ant-from-keychain' }
+      }
+      return null
+    })
+
+    await act(async () => {
+      useAIStore.setState({ provider: 'openai', rememberKey: true })
+      useAIStore.getState().setApiKey('sk-live-secret-123')
+    })
+
+    expect(mockInvoke).toHaveBeenCalledWith('ai_store_api_key', {
+      provider: 'openai',
+      apiKey: 'sk-live-secret-123',
+    })
+
+    const rawPersisted = localStorage.getItem('rustor:ai-byok-config') ?? ''
+    expect(rawPersisted).not.toContain('sk-live-secret-123')
+
+    await act(async () => {
+      await useAIStore.getState().hydrateApiKeys()
+    })
+    expect(useAIStore.getState().apiKeysByProvider.anthropic).toBe('sk-ant-from-keychain')
+
+    await act(async () => {
+      useAIStore.getState().clearApiKey()
+    })
+    expect(mockInvoke).toHaveBeenCalledWith('ai_delete_api_key', { provider: 'openai' })
+  })
+
+  it('supports inline code edit (Ctrl+K) and AI commit message generation', async () => {
+    useAIStore.setState({
+      provider: 'openai',
+      apiKeysByProvider: { openai: 'sk-test' },
+      selectedModelByProvider: { openai: 'gpt-4o-mini' },
+    })
+
+    mockInvoke.mockImplementation(async (cmd: string, args: any) => {
+      if (cmd === 'ai_send_chat') {
+        const promptText = args?.messages?.[1]?.content ?? ''
+        if (promptText.includes('TARGET SELECTION TO EDIT')) {
+          return {
+            content: '```typescript\nexport const count = 42\n```',
+            model: 'gpt-4o-mini',
+          }
+        }
+        return {
+          content: 'feat: add inline edit and git source control upgrades',
+          model: 'gpt-4o-mini',
+        }
+      }
+      return null
+    })
+
+    const replaced = await useAIStore.getState().runInlineEdit({
+      code: 'export const count = 1',
+      instruction: 'set count to 42',
+      languageId: 'typescript',
+      fileName: 'counter.ts',
+    })
+    expect(replaced).toBe('export const count = 42')
+
+    const commitMsg = await useAIStore
+      .getState()
+      .generateCommitMessage('+export const count = 42\n-export const count = 1')
+    expect(commitMsg).toBe('feat: add inline edit and git source control upgrades')
+  })
 })
