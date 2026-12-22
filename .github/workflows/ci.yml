@@ -103,7 +103,7 @@ jobs:
           brew install pkg-config
 
       - name: Run Rust unit tests
-        run: cargo test --lib --bins
+        run: cargo test --lib --bins --target ${{ matrix.target }}
         working-directory: ./src-tauri
 
   test-frontend:
@@ -180,7 +180,7 @@ jobs:
         working-directory: ./rustor
 
       - name: Build Tauri app
-        run: npm run tauri build -- --debug
+        run: npm run tauri build -- --debug --target x86_64-unknown-linux-gnu
         working-directory: ./rustor
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -271,7 +271,7 @@ jobs:
         working-directory: ./rustor
 
       - name: Build Tauri app
-        run: npm run tauri build
+        run: npm run tauri build -- --target ${{ matrix.target }}
         working-directory: ./rustor
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -282,8 +282,8 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: |
-            rustor/src-tauri/target/release/bundle/**/*
-            !rustor/src-tauri/target/release/bundle/**/*.dSYM
+            src-tauri/target/${{ matrix.target }}/release/bundle/**/*
+            !src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dSYM
           retention-days: 30
 
   performance-benchmarks:
@@ -315,7 +315,7 @@ jobs:
             libayatana-appindicator3-dev
 
       - name: Build release app
-        run: cargo build --release
+        run: cargo build --release --target x86_64-unknown-linux-gnu
         working-directory: ./src-tauri
 
       - name: Run startup time benchmark
