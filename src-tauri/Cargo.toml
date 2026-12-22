@@ -1,0 +1,61 @@
+[package]
+name = "rustor"
+version = "0.1.0"
+description = "A modern code editor built with Rust and Tauri"
+authors = ["Rustor Team"]
+license = "MIT"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tracing"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-shell = "2"
+
+
+tokio = { version = "1", features = ["full", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+anyhow = "1"
+thiserror = "1"
+
+# File system
+notify = "6"
+walkdir = "2"
+ignore = "0.4"
+
+# Git
+git2 = "0.18"
+
+# Terminal
+portable-pty = "0.8"
+
+# LSP - using compatible versions
+lsp-types = "0.94"
+jsonrpc = { version = "0.17", default-features = false }
+tokio-util = { version = "0.7", features = ["codec"] }
+futures = "0.3"
+which = "6"
+tower-lsp = "0.20"
+
+# Utils
+directories = "5"
+uuid = { version = "1", features = ["v4", "serde"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+semver = "1"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio-test = "0.4"
+serial_test = "2"
+mockall = "0.13"
+predicates = "3"

@@ -1,0 +1,6 @@
+[target.x86_64-pc-windows-msvc]
+linker = "link.exe"
+rustflags = ["-C", "link-arg=-fuse-ld=lld-link"]
+
+[build]
+target = "x86_64-pc-windows-msvc"

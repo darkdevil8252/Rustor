@@ -1,0 +1,71 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Rustor",
+  "version": "0.1.0",
+  "identifier": "com.rustor.app",
+  "build": {
+    "beforeDevCommand": "cd ../rustor && node scripts/ensure-dev-server.mjs",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "cd ../rustor && npm run build",
+    "frontendDist": "../rustor/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Rustor",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 800,
+        "minHeight": 600,
+        "center": true,
+        "decorations": false,
+        "transparent": false,
+        "resizable": true,
+        "fullscreen": false,
+        "focus": true,
+        "hiddenTitle": true,
+        "devtools": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' data: blob: https://fonts.googleapis.com https://fonts.gstatic.com; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https://open-vsx.org https://openvsx.eclipsecontent.org; connect-src 'self' http://localhost:* ws://localhost:* wss://localhost:*; font-src 'self' data: https://fonts.gstatic.com; worker-src 'self' blob:;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "Rustor",
+    "copyright": "Copyright © 2026 Rustor",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "licenseFile": "../LICENSE",
+    "windows": {
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.digicert.com",
+      "nsis": {
+        "template": "installer/installer.nsi",
+        "headerImage": "installer-assets/header.bmp",
+        "sidebarImage": "installer-assets/sidebar.bmp",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "uninstallerHeaderImage": "installer-assets/header.bmp",
+        "installMode": "currentUser",
+        "startMenuFolder": "Rustor"
+      }
+    }
+  },
+  "plugins": {
+    "dialog": null,
+    "fs": {
+      "requireLiteralLeadingDot": false
+    },
+    "shell": {
+      "open": true
+    }
+  }
+}
